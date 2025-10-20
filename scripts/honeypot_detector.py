@@ -21,21 +21,21 @@ UNISWAP_V2_FACTORY = "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f"
 WETH_ADDRESS = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
 
 # Liquidity pool settings
-INITIAL_ETH_LIQUIDITY = 10.0  # 초기 유동성 풀에 추가할 ETH 양
-INITIAL_TOKEN_LIQUIDITY = 1_000_000  # 초기 유동성 풀에 추가할 토큰 양
+INITIAL_ETH_LIQUIDITY = 10.0
+INITIAL_TOKEN_LIQUIDITY = 1_000_000
 
 # Test amounts in ETH
 TEST_AMOUNTS = {
-    "small": 0.01,      # 소액
-    "medium": 0.1,      # 중간량
-    "large": 1.0        # 대량
+    "small": 0.01,
+    "medium": 0.1,
+    "large": 1.0
 }
 
 # Honeypot detection thresholds
 THRESHOLDS = {
-    "high_risk": 0.5,    # 50% 미만 회수시 강한 의심
-    "medium_risk": 0.9,  # 90% 미만 회수시 주의
-    "safe": 0.9          # 90% 이상 회수시 정상
+    "high_risk": 0.5,
+    "medium_risk": 0.9,
+    "safe": 0.9
 }
 
 
@@ -55,6 +55,7 @@ class HoneypotDetector:
         self.weth = interface.IWETH(WETH_ADDRESS)
         self.pair_address = None
         self.liquidity_provider = None
+        self.token_owner = None
         self.results = {
             "token_address": self.token_address,
             "timestamp": datetime.now().isoformat(),
@@ -63,10 +64,87 @@ class HoneypotDetector:
             "tests": []
         }
 
+    def find_token_owner(self):
+        """
+        토큰 소유자(배포자) 주소 찾기
+
+        Returns:
+            str: 소유자 주소 또는 None
+        """
+        print(f"토큰 소유자 찾기 시작...")
+
+        # 1. owner() 함수 시도
+        try:
+            print(f"  [1/3] owner() 함수 호출 시도...")
+            owner = self.token.owner()
+            print(f"  owner() 반환값: {owner}")
+
+            if owner and owner != "0x0000000000000000000000000000000000000000":
+                balance = self.token.balanceOf(owner)
+                print(f"✅ 토큰 소유자 발견 (owner): {owner}")
+                print(f"   소유자 잔고: {balance / 1e18:.2f}")
+                return owner
+            else:
+                print(f"  ⚠️  owner()가 null 주소를 반환했습니다.")
+        except Exception as e:
+            print(f"  ⚠️  owner() 호출 실패: {type(e).__name__}: {str(e)}")
+
+        # 2. getOwner() 함수 시도 (BEP20)
+        try:
+            print(f"  [2/3] getOwner() 함수 호출 시도...")
+            owner = self.token.getOwner()
+            print(f"  getOwner() 반환값: {owner}")
+
+            if owner and owner != "0x0000000000000000000000000000000000000000":
+                balance = self.token.balanceOf(owner)
+                print(f"✅ 토큰 소유자 발견 (getOwner): {owner}")
+                print(f"   소유자 잔고: {balance / 1e18:.2f}")
+                return owner
+            else:
+                print(f"  ⚠️  getOwner()가 null 주소를 반환했습니다.")
+        except Exception as e:
+            print(f"  ⚠️  getOwner() 호출 실패: {type(e).__name__}: {str(e)}")
+
+        # 3. Transfer 이벤트에서 배포자 찾기
+        try:
+            print(f"  [3/3] Transfer 이벤트에서 배포자 찾기...")
+            total_supply = self.token.totalSupply()
+            print(f"  토큰 총 공급량: {total_supply / 1e18:.2f}")
+
+            # Transfer 이벤트 조회 (from: 0x0 -> 배포자)
+            transfer_filter = self.token.events.Transfer.createFilter(
+                fromBlock=0,
+                toBlock='latest',
+                argument_filters={'from': '0x0000000000000000000000000000000000000000'}
+            )
+
+            events = transfer_filter.get_all_entries()
+            print(f"  Transfer 이벤트 개수: {len(events)}")
+
+            if events:
+                # 첫 번째 mint 이벤트의 수신자가 배포자
+                deployer = events[0]['args']['to']
+                balance = self.token.balanceOf(deployer)
+                print(f"✅ 토큰 배포자 발견 (Transfer 이벤트): {deployer}")
+                print(f"   배포자 잔고: {balance / 1e18:.2f}")
+                return deployer
+            else:
+                print(f"  ⚠️  Transfer 이벤트를 찾을 수 없습니다.")
+        except Exception as e:
+            print(f"  ⚠️  Transfer 이벤트 조회 실패: {type(e).__name__}: {str(e)}")
+            import traceback
+            traceback.print_exc()
+
+        print(f"❌ 모든 방법이 실패했습니다. 토큰 소유자를 찾을 수 없습니다.")
+        return None
+
     def load_token(self):
         """토큰 컨트랙트 로드 및 기본 정보 조회"""
         try:
-            self.token = interface.IERC20(self.token_address)
+            # IExtendedERC20 인터페이스 사용 (owner(), getOwner() 함수 포함)
+            print(f"토큰 컨트랙트 로드 중... (확장 ERC20 인터페이스)")
+            self.token = interface.IExtendedERC20(self.token_address)
+            print(f"✅ 확장 ERC20 인터페이스로 로드 완료")
 
             # 토큰 기본 정보 조회
             try:
@@ -108,87 +186,153 @@ class HoneypotDetector:
 
     def create_liquidity_pool(self):
         """
-        WETH-TOKEN 유동성 풀 생성
+        WETH-TOKEN 유동성 풀 생성 또는 추가 유동성 공급
+        토큰 소유자를 impersonate하여 유동성 제공
 
         Returns:
             bool: 성공 여부
         """
         print(f"\n{'='*60}")
-        print("유동성 풀 생성")
+        print("유동성 풀 설정")
         print(f"{'='*60}")
 
         try:
-            # 유동성 공급자 계정 (accounts[9] 사용 - 테스트 계정과 분리)
-            self.liquidity_provider = accounts[9]
+            # 1. 토큰 소유자(배포자) 찾기
+            print(f"\n[1/6] 토큰 소유자 찾기...")
+            self.token_owner = self.find_token_owner()
 
-            # 1. 페어 존재 여부 확인
-            existing_pair = self.factory.getPair(WETH_ADDRESS, self.token_address)
-
-            if existing_pair != "0x0000000000000000000000000000000000000000":
-                print(f"⚠️  기존 유동성 풀 발견: {existing_pair}")
-                print("기존 풀을 사용하는 대신 새로운 풀을 생성합니다...")
-                # 실제로는 기존 풀이 있어도 우리가 만든 게 아니므로 새로 만들어야 함
-                # 하지만 Uniswap V2는 페어가 이미 있으면 생성 불가
-                self.pair_address = existing_pair
-                self.results["liquidity_created"] = False
-                self.results["liquidity_note"] = "기존 유동성 풀 사용"
-                print(f"✅ 기존 유동성 풀 사용: {self.pair_address}\n")
-                return True
-
-            # 2. 토큰 밸런스 확인
-            token_balance = self.token.balanceOf(self.liquidity_provider.address)
-            print(f"LP 계정 토큰 잔고: {token_balance / 10**18:.2f}")
-
-            if token_balance == 0:
-                print(f"❌ LP 계정에 토큰이 없습니다. 토큰 총 공급량을 확인하세요.")
-                self.results["error"] = "Liquidity provider has no tokens"
+            if not self.token_owner:
+                print(f"❌ 토큰 소유자를 찾을 수 없어 유동성을 공급할 수 없습니다.")
+                self.results["error"] = "Token owner not found"
                 return False
 
-            # 3. WETH 준비 (ETH를 WETH로 변환)
+            # 2. 토큰 소유자 impersonate
+            print(f"\n[2/6] 토큰 소유자 impersonate 중...")
+            self.liquidity_provider = accounts.at(self.token_owner, force=True)
+            print(f"✅ Impersonate 완료: {self.liquidity_provider.address}")
+
+            # 3. 토큰 잔고 확인
+            token_balance = self.token.balanceOf(self.liquidity_provider.address)
+            print(f"소유자 토큰 잔고: {token_balance / 10**18:.2f}")
+
+            if token_balance == 0:
+                print(f"❌ 토큰 소유자의 잔고가 0입니다.")
+                self.results["error"] = "Token owner has no tokens"
+                return False
+
+            # 4. 페어 존재 여부 확인
+            print(f"\n[3/6] 유동성 풀 존재 여부 확인...")
+            existing_pair = self.factory.getPair(WETH_ADDRESS, self.token_address)
+
+            pool_exists = existing_pair != "0x0000000000000000000000000000000000000000"
+            self.pair_address = existing_pair if pool_exists else None
+
+            if pool_exists:
+                print(f"✅ 기존 유동성 풀 발견: {self.pair_address}")
+                print(f"   → 토큰 소유자로 추가 유동성 공급 진행")
+            else:
+                print(f"⚠️  유동성 풀 없음 - 새로 생성합니다")
+
+            # 5. WETH 준비 (ETH를 WETH로 변환)
             eth_amount = int(INITIAL_ETH_LIQUIDITY * 1e18)
-            print(f"\n[1/5] {INITIAL_ETH_LIQUIDITY} ETH를 WETH로 변환 중...")
+            print(f"\n[4/6] {INITIAL_ETH_LIQUIDITY} ETH를 WETH로 변환 중...")
+
+            # impersonate 계정에 ETH가 없을 수 있으므로 테스트 계정에서 전송
+            current_balance = self.liquidity_provider.balance()
+            print(f"  소유자 현재 ETH 잔고: {current_balance / 1e18:.4f} ETH")
+
+            # 가스비 여유분 포함하여 필요한 총 ETH 계산 (가스비 약 0.1 ETH 예상)
+            gas_buffer = int(0.1 * 1e18)
+            required_eth = eth_amount + gas_buffer
+
+            if current_balance < required_eth:
+                transfer_amount = required_eth - current_balance
+                print(f"⚠️  소유자 계정 ETH 부족")
+                print(f"  필요: {required_eth / 1e18:.4f} ETH (유동성 {eth_amount / 1e18} + 가스비 {gas_buffer / 1e18})")
+                print(f"  전송: {transfer_amount / 1e18:.4f} ETH")
+                accounts[0].transfer(self.liquidity_provider, transfer_amount)
+                print(f"✅ ETH 전송 완료")
+                print(f"  소유자 새 잔고: {self.liquidity_provider.balance() / 1e18:.4f} ETH")
 
             self.weth.deposit({"from": self.liquidity_provider, "value": eth_amount})
             weth_balance = self.weth.balanceOf(self.liquidity_provider.address)
             print(f"✅ WETH 변환 완료: {weth_balance / 1e18:.2f} WETH")
 
-            # 4. 토큰 준비
+            # 6. 토큰 준비
             token_amount = min(token_balance, int(INITIAL_TOKEN_LIQUIDITY * 10**18))
-            print(f"\n[2/5] 토큰 준비: {token_amount / 10**18:.2f} 토큰")
+            print(f"\n[5/6] 토큰 준비: {token_amount / 10**18:.2f} 토큰")
 
-            # 5. 페어 생성
-            print(f"\n[3/5] WETH-TOKEN 페어 생성 중...")
-            tx = self.factory.createPair(WETH_ADDRESS, self.token_address, {"from": self.liquidity_provider})
-            self.pair_address = self.factory.getPair(WETH_ADDRESS, self.token_address)
-            print(f"✅ 페어 생성 완료: {self.pair_address}")
+            # 7. 페어가 없으면 생성
+            if not pool_exists:
+                print(f"\n[6/6] WETH-TOKEN 페어 생성 중...")
+                self.factory.createPair(WETH_ADDRESS, self.token_address, {"from": self.liquidity_provider})
+                self.pair_address = self.factory.getPair(WETH_ADDRESS, self.token_address)
+                print(f"✅ 페어 생성 완료: {self.pair_address}")
 
             pair = interface.IUniswapV2Pair(self.pair_address)
 
-            # 6. 토큰 및 WETH를 페어에 전송
-            print(f"\n[4/5] 유동성 토큰 전송 중...")
+            # 8. 유동성 공급 준비
+            print(f"\n{'기존 풀에 추가 유동성 공급' if pool_exists else '새 풀에 초기 유동성 공급'}...")
 
-            # WETH 전송
-            self.weth.transfer(self.pair_address, eth_amount, {"from": self.liquidity_provider})
+            # 잔고 확인
+            print(f"\n[유동성 공급 전 잔고 확인]")
+            weth_balance_check = self.weth.balanceOf(self.liquidity_provider.address)
+            token_balance_check = self.token.balanceOf(self.liquidity_provider.address)
+            print(f"  WETH 잔고: {weth_balance_check / 1e18:.4f}")
+            print(f"  Token 잔고: {token_balance_check / 1e18:.4f}")
+            print(f"  필요 WETH: {eth_amount / 1e18:.4f}")
+            print(f"  필요 Token: {token_amount / 1e18:.4f}")
 
-            # 토큰 전송
-            self.token.transfer(self.pair_address, token_amount, {"from": self.liquidity_provider})
+            # 잔고 부족 체크
+            if weth_balance_check < eth_amount:
+                print(f"❌ WETH 잔고 부족!")
+                return False
+            if token_balance_check < token_amount:
+                print(f"❌ Token 잔고 부족!")
+                return False
 
-            print(f"✅ WETH 전송: {eth_amount / 1e18:.2f}")
-            print(f"✅ 토큰 전송: {token_amount / 10**18:.2f}")
+            # WETH approve (큰 값으로 approve)
+            max_approve = 2**256 - 1
+            print(f"\n[Approve 진행]")
+            self.weth.approve(UNISWAP_V2_ROUTER, max_approve, {"from": self.liquidity_provider})
+            weth_allowance = self.weth.allowance(self.liquidity_provider.address, UNISWAP_V2_ROUTER)
+            print(f"  ✅ WETH Approve 완료: {weth_allowance / 1e18:.4f}")
 
-            # 7. 유동성 민트
-            print(f"\n[5/5] 유동성 민트 중...")
-            tx = pair.mint(self.liquidity_provider.address, {"from": self.liquidity_provider})
+            # Token approve (큰 값으로 approve)
+            self.token.approve(UNISWAP_V2_ROUTER, max_approve, {"from": self.liquidity_provider})
+            token_allowance = self.token.allowance(self.liquidity_provider.address, UNISWAP_V2_ROUTER)
+            print(f"  ✅ Token Approve 완료: {token_allowance / 1e18:.4f}")
+
+            # Router를 통해 유동성 추가
+            deadline = chain.time() + 300
+
+            print(f"\n[addLiquidity 호출]")
+            print(f"  WETH: {eth_amount / 1e18:.4f}")
+            print(f"  Token: {token_amount / 1e18:.4f}")
+
+            tx = self.router.addLiquidity(
+                WETH_ADDRESS,
+                self.token_address,
+                eth_amount,
+                token_amount,
+                0,  # amountAMin (슬리피지 100% 허용)
+                0,  # amountBMin (슬리피지 100% 허용)
+                self.liquidity_provider.address,
+                deadline,
+                {"from": self.liquidity_provider}
+            )
 
             # 리저브 확인
             reserves = pair.getReserves()
-            print(f"✅ 유동성 풀 생성 완료!")
+            print(f"✅ 유동성 공급 완료!")
             print(f"   Reserve 0: {reserves[0] / 1e18:.2f}")
             print(f"   Reserve 1: {reserves[1] / 1e18:.2f}")
 
             self.results["liquidity_created"] = True
             self.results["liquidity_info"] = {
                 "pair_address": self.pair_address,
+                "pool_existed": pool_exists,
+                "liquidity_provider": self.liquidity_provider.address,
                 "eth_added": INITIAL_ETH_LIQUIDITY,
                 "token_added": token_amount / 10**18,
                 "reserve0": reserves[0],
@@ -199,7 +343,9 @@ class HoneypotDetector:
             return True
 
         except Exception as e:
-            print(f"❌ 유동성 풀 생성 실패: {str(e)}")
+            print(f"❌ 유동성 공급 실패: {str(e)}")
+            import traceback
+            traceback.print_exc()
             self.results["liquidity_error"] = str(e)
             return False
 
@@ -452,69 +598,10 @@ class HoneypotDetector:
         return filepath
 
 
-def load_tokens_from_file(filepath="tokens.txt"):
-    """
-    파일에서 토큰 주소 목록을 읽어옴
-
-    Args:
-        filepath (str): 토큰 주소가 저장된 파일 경로
-
-    Returns:
-        list: 토큰 주소 목록
-    """
-    tokens = []
-
-    # 프로젝트 루트에서 파일 찾기
-    project_root = Path(__file__).parent.parent
-    token_file = project_root / filepath
-
-    if not token_file.exists():
-        return tokens
-
-    with open(token_file, 'r', encoding='utf-8') as f:
-        for line in f:
-            # 주석 제거 및 공백 제거
-            line = line.split('#')[0].strip()
-
-            # 빈 줄 건너뛰기
-            if not line:
-                continue
-
-            # 0x로 시작하고 길이가 42인 주소만 추가
-            if line.startswith("0x") and len(line) == 42:
-                tokens.append(line)
-
-    return tokens
-
-
-def test_single_token(token_address):
-    """
-    단일 토큰 검사
-
-    Args:
-        token_address (str): 검사할 토큰 주소
-
-    Returns:
-        str: 결과 파일 경로
-    """
-    print(f"\n{'#'*60}")
-    print(f"# 검사 시작: {token_address}")
-    print(f"{'#'*60}")
-
-    # 탐지기 실행
-    detector = HoneypotDetector(token_address)
-    results = detector.run_tests()
-
-    # 결과 저장
-    filepath = detector.save_results()
-
-    return filepath
 
 
 def main():
-    """메인 함수 - 단일 토큰 또는 배치 검사"""
-    import sys
-
+    """메인 함수 - .env 기반 단일 토큰 검사"""
     # 네트워크 확인
     if "fork" not in network.show_active():
         print("⚠️  경고: 메인넷 포크가 아닌 네트워크에서 실행 중입니다.")
@@ -528,69 +615,36 @@ def main():
     # 가스 전략 설정 (저렴하게)
     gas_price("5 gwei")
 
-    # 토큰 주소 결정 우선순위:
-    # 1. 환경 변수 TOKEN_ADDRESS
-    # 2. tokens.txt 파일의 목록
-
+    # .env에서 토큰 주소 읽기
     token_address = os.getenv("TOKEN_ADDRESS")
 
-    if token_address:
-        # 단일 토큰 검사
-        print(f"\n📍 단일 토큰 검사 모드")
-        print(f"검사 토큰: {token_address}")
+    if not token_address:
+        print("\n" + "="*60)
+        print("❌ 오류: TOKEN_ADDRESS가 설정되지 않았습니다")
+        print("="*60)
+        print("\n.env 파일에 다음을 추가하세요:")
+        print("\nTOKEN_ADDRESS=0x6982508145454Ce325dDbE47a25d4ec3d2311933")
+        print("BLOCK_NUMBER=17046105")
+        print("\n실행:")
+        print("  brownie run scripts/honeypot_detector.py --network mainnet-fork")
+        print("="*60 + "\n")
+        return
 
-        filepath = test_single_token(token_address)
+    print(f"\n📍 단일 토큰 검사 모드")
+    print(f"토큰 주소: {token_address}")
+    print(f"{'='*60}")
 
-        print(f"\n✅ 탐지 완료!")
-        print(f"📄 상세 결과: {filepath}")
+    # 탐지기 실행
+    print(f"\n{'#'*60}")
+    print(f"# 검사 시작: {token_address}")
+    print(f"{'#'*60}")
 
-    else:
-        # tokens.txt에서 토큰 목록 읽기
-        tokens = load_tokens_from_file("tokens.txt")
+    detector = HoneypotDetector(token_address)
+    results = detector.run_tests()
 
-        if not tokens:
-            print("\n" + "="*60)
-            print("사용법:")
-            print("="*60)
-            print("\n방법 1: 단일 토큰 검사 (.env 파일)")
-            print("  echo 'TOKEN_ADDRESS=0x6982508145454Ce325dDbE47a25d4ec3d2311933' >> .env")
-            print("  brownie run scripts/honeypot_detector.py --network mainnet-fork")
-            print("\n방법 2: 배치 검사 (tokens.txt 파일)")
-            print("  1. tokens.txt 파일을 열어서 토큰 주소를 추가하세요")
-            print("  2. brownie run scripts/honeypot_detector.py --network mainnet-fork")
-            print("\n예시 tokens.txt:")
-            print("  0x6982508145454Ce325dDbE47a25d4ec3d2311933  # PEPE")
-            print("  0x95aD61b0a150d79219dCF64E1E6Cc01f0B64C4cE  # SHIB")
-            print("="*60 + "\n")
-            return
+    # 결과 저장
+    filepath = detector.save_results()
 
-        # 배치 검사
-        print(f"\n📍 배치 검사 모드")
-        print(f"검사할 토큰 수: {len(tokens)}")
-        print(f"{'='*60}")
-
-        results_files = []
-        successful = 0
-        failed = 0
-
-        for i, token in enumerate(tokens, 1):
-            print(f"\n진행: {i}/{len(tokens)}")
-
-            try:
-                filepath = test_single_token(token)
-                results_files.append(filepath)
-                successful += 1
-            except Exception as e:
-                print(f"❌ 오류 발생: {str(e)}")
-                failed += 1
-                continue
-
-        # 최종 요약
-        print(f"\n{'='*60}")
-        print(f"배치 검사 완료")
-        print(f"{'='*60}")
-        print(f"✅ 성공: {successful}")
-        print(f"❌ 실패: {failed}")
-        print(f"📁 결과 파일: {len(results_files)}개")
-        print(f"\n결과 위치: results/")
-        print(f"{'='*60}\n")
+    print(f"\n✅ 탐지 완료!")
+    print(f"📄 상세 결과: {filepath}")
+    print(f"{'='*60}\n")
