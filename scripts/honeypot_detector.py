@@ -142,9 +142,7 @@ class HoneypotDetector:
         """토큰 컨트랙트 로드 및 기본 정보 조회"""
         try:
             # IExtendedERC20 인터페이스 사용 (owner(), getOwner() 함수 포함)
-            print(f"토큰 컨트랙트 로드 중... (확장 ERC20 인터페이스)")
             self.token = interface.IExtendedERC20(self.token_address)
-            print(f"✅ 확장 ERC20 인터페이스로 로드 완료")
 
             # 토큰 기본 정보 조회
             try:
@@ -206,12 +204,64 @@ class HoneypotDetector:
                 self.results["error"] = "Token owner not found"
                 return False
 
-            # 2. 토큰 소유자 impersonate
-            print(f"\n[2/6] 토큰 소유자 impersonate 중...")
+            # 2. 페어 존재 여부 확인
+            print(f"\n[2/6] 유동성 풀 존재 여부 확인...")
+            existing_pair = self.factory.getPair(WETH_ADDRESS, self.token_address)
+
+            pool_exists = existing_pair != "0x0000000000000000000000000000000000000000"
+            self.pair_address = existing_pair if pool_exists else None
+
+            # 기존 풀이 있으면 리저브 확인
+            needs_liquidity = True
+            if pool_exists:
+                print(f"✅ 기존 유동성 풀 발견: {self.pair_address}")
+
+                # 리저브 확인
+                pair = interface.IUniswapV2Pair(self.pair_address)
+                reserves = pair.getReserves()
+                reserve0 = reserves[0]
+                reserve1 = reserves[1]
+
+                # token0 확인하여 WETH와 Token의 리저브 구분
+                token0 = pair.token0()
+
+                if token0.lower() == WETH_ADDRESS.lower():
+                    weth_reserve = reserve0
+                    token_reserve = reserve1
+                else:
+                    weth_reserve = reserve1
+                    token_reserve = reserve0
+
+                print(f"   현재 유동성:")
+                print(f"   - WETH: {weth_reserve / 1e18:.4f}")
+                print(f"   - Token: {token_reserve / 1e18:.4f}")
+
+                # 최소 요구 유동성 (1 ETH 이상이면 충분하다고 판단)
+                min_required_weth = int(1.0 * 1e18)
+
+                if weth_reserve >= min_required_weth:
+                    print(f"✅ 충분한 유동성 존재 - 추가 공급 건너뜀")
+                    needs_liquidity = False
+                    self.results["liquidity_created"] = False
+                    self.results["liquidity_note"] = "기존 유동성 충분 (추가 공급 불필요)"
+                else:
+                    print(f"⚠️  유동성 부족 ({weth_reserve / 1e18:.4f} ETH) - 추가 공급 진행")
+                    needs_liquidity = True
+            else:
+                print(f"⚠️  유동성 풀 없음 - 새로 생성합니다")
+                needs_liquidity = True
+
+            # 유동성이 필요 없으면 여기서 종료
+            if not needs_liquidity:
+                print(f"{'='*60}\n")
+                return True
+
+            # 3. 토큰 소유자 impersonate (유동성 공급이 필요한 경우에만)
+            print(f"\n[3/6] 토큰 소유자 impersonate 중...")
             self.liquidity_provider = accounts.at(self.token_owner, force=True)
             print(f"✅ Impersonate 완료: {self.liquidity_provider.address}")
 
-            # 3. 토큰 잔고 확인
+            # 4. 토큰 잔고 확인
             token_balance = self.token.balanceOf(self.liquidity_provider.address)
             print(f"소유자 토큰 잔고: {token_balance / 10**18:.2f}")
 
@@ -219,19 +269,6 @@ class HoneypotDetector:
                 print(f"❌ 토큰 소유자의 잔고가 0입니다.")
                 self.results["error"] = "Token owner has no tokens"
                 return False
-
-            # 4. 페어 존재 여부 확인
-            print(f"\n[3/6] 유동성 풀 존재 여부 확인...")
-            existing_pair = self.factory.getPair(WETH_ADDRESS, self.token_address)
-
-            pool_exists = existing_pair != "0x0000000000000000000000000000000000000000"
-            self.pair_address = existing_pair if pool_exists else None
-
-            if pool_exists:
-                print(f"✅ 기존 유동성 풀 발견: {self.pair_address}")
-                print(f"   → 토큰 소유자로 추가 유동성 공급 진행")
-            else:
-                print(f"⚠️  유동성 풀 없음 - 새로 생성합니다")
 
             # 5. WETH 준비 (ETH를 WETH로 변환)
             eth_amount = int(INITIAL_ETH_LIQUIDITY * 1e18)
@@ -483,9 +520,6 @@ class HoneypotDetector:
 
     def run_tests(self):
         """모든 테스트 실행"""
-        print(f"\n{'#'*60}")
-        print(f"# 허니팟 탐지 테스트 시작")
-        print(f"{'#'*60}")
 
         # 토큰 로드
         if not self.load_token():
@@ -593,8 +627,6 @@ class HoneypotDetector:
         with open(filepath, 'w', encoding='utf-8') as f:
             json.dump(self.results, f, indent=2, ensure_ascii=False)
 
-        print(f"💾 결과 저장: {filepath}")
-
         return filepath
 
 
@@ -630,10 +662,6 @@ def main():
         print("="*60 + "\n")
         return
 
-    print(f"\n📍 단일 토큰 검사 모드")
-    print(f"토큰 주소: {token_address}")
-    print(f"{'='*60}")
-
     # 탐지기 실행
     print(f"\n{'#'*60}")
     print(f"# 검사 시작: {token_address}")
@@ -645,6 +673,5 @@ def main():
     # 결과 저장
     filepath = detector.save_results()
 
-    print(f"\n✅ 탐지 완료!")
     print(f"📄 상세 결과: {filepath}")
     print(f"{'='*60}\n")
