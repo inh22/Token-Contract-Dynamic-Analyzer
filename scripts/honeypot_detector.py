@@ -14,7 +14,6 @@ from brownie import accounts, chain, interface, network
 from brownie.network import gas_price
 from eth_utils import to_checksum_address
 
-
 # Constants
 UNISWAP_V2_ROUTER = "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D"
 UNISWAP_V2_FACTORY = "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f"
@@ -64,78 +63,107 @@ class HoneypotDetector:
             "tests": []
         }
 
-    def find_token_owner(self):
+    def find_liquidity_provider(self):
         """
-        토큰 소유자(배포자) 주소 찾기
+        유동성 공급자 찾기 (owner, getOwner, 배포자 순으로 확인하고 충분한 토큰이 있으면 즉시 반환)
 
         Returns:
-            str: 소유자 주소 또는 None
+            str: 유동성 공급에 사용할 주소 또는 None
         """
-        print(f"토큰 소유자 찾기 시작...")
+        print(f"유동성 공급자 찾기 시작...")
+
+        total_supply = self.token.totalSupply()
+        print(f"토큰 총 공급량: {total_supply / 1e18:.2f}")
+
+        # 필요한 토큰 양 (유동성 공급에 필요한 최소량)
+        required_tokens = int(INITIAL_TOKEN_LIQUIDITY * 10**18)
+        print(f"필요한 토큰 양: {required_tokens / 1e18:.2f}\n")
 
         # 1. owner() 함수 시도
         try:
-            print(f"  [1/3] owner() 함수 호출 시도...")
+            print(f"[1/3] owner() 함수 호출 시도...")
             owner = self.token.owner()
-            print(f"  owner() 반환값: {owner}")
 
             if owner and owner != "0x0000000000000000000000000000000000000000":
                 balance = self.token.balanceOf(owner)
-                print(f"✅ 토큰 소유자 발견 (owner): {owner}")
-                print(f"   소유자 잔고: {balance / 1e18:.2f}")
-                return owner
+                print(f"  ✅ Owner 발견: {owner}")
+                print(f"     잔고: {balance / 1e18:.2f} ({balance * 100 / total_supply:.2f}%)")
+
+                if balance >= required_tokens:
+                    print(f"     ✅ 충분한 토큰 보유 - owner() 선택\n")
+                    return owner
+                else:
+                    print(f"     ❌ 토큰 부족 - 다음 후보 확인\n")
             else:
-                print(f"  ⚠️  owner()가 null 주소를 반환했습니다.")
+                print(f"  ⚠️  owner()가 null 주소 반환\n")
         except Exception as e:
-            print(f"  ⚠️  owner() 호출 실패: {type(e).__name__}: {str(e)}")
+            print(f"  ⚠️  owner() 호출 실패: {type(e).__name__}\n")
 
         # 2. getOwner() 함수 시도 (BEP20)
         try:
-            print(f"  [2/3] getOwner() 함수 호출 시도...")
+            print(f"[2/3] getOwner() 함수 호출 시도...")
             owner = self.token.getOwner()
-            print(f"  getOwner() 반환값: {owner}")
 
             if owner and owner != "0x0000000000000000000000000000000000000000":
                 balance = self.token.balanceOf(owner)
-                print(f"✅ 토큰 소유자 발견 (getOwner): {owner}")
-                print(f"   소유자 잔고: {balance / 1e18:.2f}")
-                return owner
-            else:
-                print(f"  ⚠️  getOwner()가 null 주소를 반환했습니다.")
-        except Exception as e:
-            print(f"  ⚠️  getOwner() 호출 실패: {type(e).__name__}: {str(e)}")
+                print(f"  ✅ Owner 발견: {owner}")
+                print(f"     잔고: {balance / 1e18:.2f} ({balance * 100 / total_supply:.2f}%)")
 
-        # 3. Transfer 이벤트에서 배포자 찾기
+                if balance >= required_tokens:
+                    print(f"     ✅ 충분한 토큰 보유 - getOwner() 선택\n")
+                    return owner
+                else:
+                    print(f"     ❌ 토큰 부족 - 다음 후보 확인\n")
+            else:
+                print(f"  ⚠️  getOwner()가 null 주소 반환\n")
+        except Exception as e:
+            print(f"  ⚠️  getOwner() 호출 실패: {type(e).__name__}\n")
+
+        # 3. 페어 생성자 찾기 (PairCreated 이벤트 조회)
         try:
-            print(f"  [3/3] Transfer 이벤트에서 배포자 찾기...")
-            total_supply = self.token.totalSupply()
-            print(f"  토큰 총 공급량: {total_supply / 1e18:.2f}")
+            print(f"[3/3] 페어 생성자 찾기 (PairCreated 이벤트)...")
 
-            # Transfer 이벤트 조회 (from: 0x0 -> 배포자)
-            transfer_filter = self.token.events.Transfer.createFilter(
-                fromBlock=0,
-                toBlock='latest',
-                argument_filters={'from': '0x0000000000000000000000000000000000000000'}
-            )
+            # 페어 주소 확인
+            pair_address = self.factory.getPair(WETH_ADDRESS, self.token_address)
 
-            events = transfer_filter.get_all_entries()
-            print(f"  Transfer 이벤트 개수: {len(events)}")
-
-            if events:
-                # 첫 번째 mint 이벤트의 수신자가 배포자
-                deployer = events[0]['args']['to']
-                balance = self.token.balanceOf(deployer)
-                print(f"✅ 토큰 배포자 발견 (Transfer 이벤트): {deployer}")
-                print(f"   배포자 잔고: {balance / 1e18:.2f}")
-                return deployer
+            if pair_address == "0x0000000000000000000000000000000000000000":
+                print(f"  ⚠️  페어가 아직 생성되지 않음\n")
             else:
-                print(f"  ⚠️  Transfer 이벤트를 찾을 수 없습니다.")
-        except Exception as e:
-            print(f"  ⚠️  Transfer 이벤트 조회 실패: {type(e).__name__}: {str(e)}")
-            import traceback
-            traceback.print_exc()
+                print(f"  페어 주소: {pair_address}")
 
-        print(f"❌ 모든 방법이 실패했습니다. 토큰 소유자를 찾을 수 없습니다.")
+                # Factory의 PairCreated 이벤트 조회
+                pair_created_filter = self.factory.events.PairCreated.create_filter(
+                    fromBlock=0,
+                    argument_filters={'pair': pair_address}
+                )
+
+                events = pair_created_filter.get_all_entries()
+
+                if events:
+                    # PairCreated 이벤트의 트랜잭션에서 생성자 찾기
+                    tx_hash = events[0].transactionHash
+                    # chain.get_transaction 사용 (Brownie의 연결 사용)
+                    tx_receipt = chain.get_transaction(tx_hash)
+                    pair_creator = tx_receipt['from']
+
+                    print(f"  ✅ 페어 생성자 발견: {pair_creator}")
+
+                    balance = self.token.balanceOf(pair_creator)
+                    print(f"     잔고: {balance / 1e18:.2f} ({balance * 100 / total_supply:.2f}%)")
+
+                    if balance >= required_tokens:
+                        print(f"     ✅ 충분한 토큰 보유 - pair creator 선택\n")
+                        return pair_creator
+                    else:
+                        print(f"     ❌ 토큰 부족\n")
+                else:
+                    print(f"  ⚠️  PairCreated 이벤트를 찾을 수 없음\n")
+        except Exception as e:
+            print(f"  ⚠️  페어 생성자 찾기 실패: {type(e).__name__}: {str(e)}\n")
+
+        # 모든 후보가 충분한 토큰을 보유하지 못함
+        print(f"❌ owner(), getOwner(), 배포자 모두 충분한 토큰이 없습니다.")
+        print(f"   필요: {required_tokens / 1e18:.2f}\n")
         return None
 
     def load_token(self):
@@ -184,8 +212,7 @@ class HoneypotDetector:
 
     def create_liquidity_pool(self):
         """
-        WETH-TOKEN 유동성 풀 생성 또는 추가 유동성 공급
-        토큰 소유자를 impersonate하여 유동성 제공
+        WETH-TOKEN 유동성 풀 확인 및 필요시 추가 공급
 
         Returns:
             bool: 성공 여부
@@ -195,17 +222,8 @@ class HoneypotDetector:
         print(f"{'='*60}")
 
         try:
-            # 1. 토큰 소유자(배포자) 찾기
-            print(f"\n[1/6] 토큰 소유자 찾기...")
-            self.token_owner = self.find_token_owner()
-
-            if not self.token_owner:
-                print(f"❌ 토큰 소유자를 찾을 수 없어 유동성을 공급할 수 없습니다.")
-                self.results["error"] = "Token owner not found"
-                return False
-
-            # 2. 페어 존재 여부 확인
-            print(f"\n[2/6] 유동성 풀 존재 여부 확인...")
+            # 1. 페어 존재 여부 확인 (가장 먼저)
+            print(f"\n[1/3] 유동성 풀 존재 여부 확인...")
             existing_pair = self.factory.getPair(WETH_ADDRESS, self.token_address)
 
             pool_exists = existing_pair != "0x0000000000000000000000000000000000000000"
@@ -245,29 +263,38 @@ class HoneypotDetector:
                     self.results["liquidity_created"] = False
                     self.results["liquidity_note"] = "기존 유동성 충분 (추가 공급 불필요)"
                 else:
-                    print(f"⚠️  유동성 부족 ({weth_reserve / 1e18:.4f} ETH) - 추가 공급 진행")
+                    print(f"⚠️  유동성 부족 ({weth_reserve / 1e18:.4f} ETH) - 추가 공급 필요")
                     needs_liquidity = True
             else:
-                print(f"⚠️  유동성 풀 없음 - 새로 생성합니다")
+                print(f"⚠️  유동성 풀 없음 - 새로 생성 필요")
                 needs_liquidity = True
 
-            # 유동성이 필요 없으면 여기서 종료
+            # 유동성이 충분하면 여기서 종료 (바로 시뮬레이션으로)
             if not needs_liquidity:
                 print(f"{'='*60}\n")
                 return True
 
-            # 3. 토큰 소유자 impersonate (유동성 공급이 필요한 경우에만)
-            print(f"\n[3/6] 토큰 소유자 impersonate 중...")
+            # 2. 토큰 보유자 찾기 (유동성이 필요한 경우에만)
+            print(f"\n[2/3] 토큰 보유자 찾기...")
+            self.token_owner = self.find_liquidity_provider()
+
+            if not self.token_owner:
+                print(f"❌ 토큰 보유자를 찾을 수 없어 유동성을 공급할 수 없습니다.")
+                self.results["error"] = "Token owner not found"
+                return False
+
+            # 3. 토큰 보유자 impersonate
+            print(f"\n[3/3] 토큰 보유자 impersonate 중...")
             self.liquidity_provider = accounts.at(self.token_owner, force=True)
             print(f"✅ Impersonate 완료: {self.liquidity_provider.address}")
 
             # 4. 토큰 잔고 확인
             token_balance = self.token.balanceOf(self.liquidity_provider.address)
-            print(f"소유자 토큰 잔고: {token_balance / 10**18:.2f}")
+            print(f"보유자 토큰 잔고: {token_balance / 10**18:.2f}")
 
             if token_balance == 0:
-                print(f"❌ 토큰 소유자의 잔고가 0입니다.")
-                self.results["error"] = "Token owner has no tokens"
+                print(f"❌ 토큰 보유자의 잔고가 0입니다.")
+                self.results["error"] = "Token holder has no tokens"
                 return False
 
             # 5. WETH 준비 (ETH를 WETH로 변환)
